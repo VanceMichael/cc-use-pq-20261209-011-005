@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { authority, block, capture, request, rights, solo, soloRequest, stage } from '../examples/sample.js';
 import { command } from '../src/main.js';
+import { measure } from '../src/stage/meter.js';
 import { confirmSource, inspectPackage, issue, parseReceipt } from '../src/release/receipt.js';
 import { auditStore, readBounded, readPackage, retain } from '../src/release/store.js';
 import { fromWave, toWave } from '../src/release/wave.js';
@@ -45,18 +46,51 @@ test('standard PCM wave preserves signed extrema and refuses malformed RIFF dime
 test('receipt binds interval, usage and source evidence to literal waveform', () => {
   const {desk,item,encoded} = material();
   const result = confirmSource(desk,encoded,item.wav);
+  assert.equal(result.version,2);
   assert.equal(result.uid,item.receipt.uid);
   assert.equal(result.request.outlet,'radio');
   assert.equal(result.evidence.length,2);
+  assert.deepEqual(result.evidence[0]?.distortion,[]);
   assert.equal(result.evidence[0]?.proofs[0]?.start,800);
   assert.equal(result.evidence[0]?.proofs.at(-1)?.end,1600);
   assert.deepEqual(result.permissions,['duet-radio']);
   assert.equal(result.waveform.hash,sha(item.wav));
+  assert.equal(result.levelPlan.id,item.receipt.levelPlan.id);
+  assert.deepEqual(result.levelPlan.factors,[{start:800,end:1600,factor:256}]);
   const tail = Buffer.from(item.wav);
   tail[tail.length-1] = tail[tail.length-1]! ^ 1;
   assert.throws(() => inspectPackage(encoded,tail), /waveform does not match/);
   const differentCue = Buffer.from(encoded.toString().replace('"cue":"duet"','"cue":"solo"'));
-  assert.throws(() => parseReceipt(differentCue), /receipt digest/);
+  assert.throws(() => parseReceipt(differentCue), /digest mismatch/);
+  const tamperedPlan = structuredClone(result);
+  tamperedPlan.levelPlan.factors[0]!.factor = 200;
+  assert.throws(() => parseReceipt(Buffer.from(canonical(tamperedPlan))), /level plan digest/);
+});
+
+test('receipts carry a distinct level plan identity when the loudness arrangement changes', () => {
+  const quiet = issue(new Desk(stage,rights(),[capture([
+    block('mic',800,800,3000), block('bed',800,800,2000),
+  ])]), request());
+  const loud = issue(new Desk(stage,rights(),[capture([
+    block('mic',800,800,22000), block('bed',800,800,12000),
+  ])]), request());
+  assert.ok('receipt' in quiet && 'receipt' in loud);
+  assert.notEqual(quiet.receipt.levelPlan.id, loud.receipt.levelPlan.id);
+  assert.notEqual(quiet.receipt.uid, loud.receipt.uid);
+  assert.ok(loud.receipt.levelPlan.factors[0]!.factor < 256);
+});
+
+test('independent verification rejects a waveform that breaks the declared level plan', () => {
+  const {item} = material();
+  const forged = structuredClone(item.receipt);
+  const hot = new Int16Array(forged.output.frames);
+  hot.fill(forged.levelPlan.limits.maxPeak + 1);
+  const hotWave = toWave(hot);
+  forged.waveform = {bytes: hotWave.length, hash: sha(hotWave)};
+  forged.output = measure(hot, forged.request.start);
+  const {uid: _id, ...forgedBody} = forged;
+  const reEncoded = Buffer.from(canonical({...forgedBody, uid: sha(canonical(forgedBody))}));
+  assert.throws(() => inspectPackage(reEncoded, hotWave), /level plan window exceeds/);
 });
 
 test('custody confirms only when the original program, grants and take can be replayed', () => {

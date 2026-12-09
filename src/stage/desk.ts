@@ -3,7 +3,10 @@ import {
 } from '../capture/inventory.js';
 import type { Track } from '../capture/pulse.js';
 import { canonical, DeskError, sha, type Span } from '../value.js';
-import { compareSignals, makePreview, measure, signalIssues, type Signal } from './meter.js';
+import {
+  buildLevelPlan, compareSignals, distortionWindows, makePreview, measure, quietWindows,
+  peakWindows, signalIssues, type DistortionWindow, type LevelPlan, type Signal,
+} from './meter.js';
 import { locate, programId, readProgram, readRequest, tracksFor, type ClipRequest, type Cue, type Program } from './program.js';
 import { readRights, rightsId, ruleOn, type RightResult, type Rights } from './rights.js';
 
@@ -16,6 +19,7 @@ export interface TrackProblem {
 export interface Evidence {
   track: Track;
   signal: Signal;
+  distortion: DistortionWindow[];
   proofs: BlockProof[];
 }
 
@@ -35,6 +39,9 @@ export interface Decision {
   evidence: Evidence[];
   output: Signal | null;
   mixSaturations: number;
+  levelPlan: LevelPlan | null;
+  quietWindows: Span[];
+  peakWindows: Span[];
   use: RightResult;
   reasons: string[];
 }
@@ -54,14 +61,15 @@ function bindTracks(
   cue: Cue,
   request: ClipRequest,
   entry: TakeInventory | undefined,
+  window: Span = request,
 ): Taking {
   const result: Taking = {defects: []};
   for (const track of tracksFor(cue, request.sound)) {
     if (!entry) {
-      result.defects.push({track, gaps: [{start: request.start, end: request.end}], conflicts: []});
+      result.defects.push({track, gaps: [{start: window.start, end: window.end}], conflicts: []});
       continue;
     }
-    const slice = takeSlice(entry, track, request);
+    const slice = takeSlice(entry, track, window);
     if (!slice.ok) {
       result.defects.push({track, gaps: slice.gaps, conflicts: slice.conflicts});
       continue;
@@ -72,7 +80,12 @@ function bindTracks(
 }
 
 function evidenceFor(slice: TrackSlice): Evidence {
-  return {track: slice.track, signal: measure(slice.samples, slice.start), proofs: slice.proofs};
+  return {
+    track: slice.track,
+    signal: measure(slice.samples, slice.start),
+    distortion: distortionWindows(slice),
+    proofs: slice.proofs,
+  };
 }
 
 export class Desk {
@@ -111,10 +124,31 @@ export class Desk {
     const micEvidence = mic && evidenceFor(mic);
     const bedEvidence = bed && evidenceFor(bed);
     const evidence = [micEvidence, bedEvidence].filter((item): item is Evidence => item !== undefined);
-    const preview = mic && !defects.length ? makePreview(request.sound, mic, bed) : undefined;
+    let preview;
+    if (mic && !defects.length) {
+      const cueTaking = bindTracks(cue, request, entry, {start: cue.start, end: cue.end});
+      const plan = cueTaking.mic
+        ? buildLevelPlan(cue.id, {start: cue.start, end: cue.end}, cue.limits, request.sound, cueTaking.mic, cueTaking.bed)
+        : buildLevelPlan(cue.id, {start: cue.start, end: cue.end}, cue.limits, request.sound, mic, bed);
+      preview = makePreview(request.sound, mic, bed, plan);
+    }
     const output = preview ? measure(preview.samples, request.start) : null;
+    const quiet = preview ? quietWindows(preview.samples, request.start, cue.limits.minRms) : [];
+    const peaks = preview ? peakWindows(preview.samples, request.start, cue.limits.maxPeak) : [];
     if (output && micEvidence && preview) {
-      reasons.push(...signalIssues(micEvidence.signal, bedEvidence?.signal, output, cue.limits, preview.mixSaturations));
+      reasons.push(...signalIssues(
+        micEvidence.signal,
+        bedEvidence?.signal,
+        output,
+        cue.limits,
+        preview.mixSaturations,
+        {
+          outputQuiet: quiet,
+          outputPeaks: peaks,
+          micDistortion: micEvidence.distortion,
+          bedDistortion: bedEvidence?.distortion ?? [],
+        },
+      ));
     }
     const decision: Decision = {
       accepted: !reasons.length,
@@ -132,6 +166,9 @@ export class Desk {
       evidence,
       output,
       mixSaturations: preview?.mixSaturations ?? 0,
+      levelPlan: preview?.levelPlan ?? null,
+      quietWindows: quiet,
+      peakWindows: peaks,
       use,
       reasons,
     };

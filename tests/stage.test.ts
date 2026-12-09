@@ -3,9 +3,10 @@ import test from 'node:test';
 import { authority, block, capture, request, rights, solo, soloRequest, stage } from '../examples/sample.js';
 import { compareDecisions, Desk } from '../src/stage/desk.js';
 import { measure, segmentSignals } from '../src/stage/meter.js';
-import { readProgram, readRequest } from '../src/stage/program.js';
+import { readProgram, readRequest, type Program } from '../src/stage/program.js';
 import { readRights } from '../src/stage/rights.js';
 import { reviewSlate } from '../src/stage/slate.js';
+import { issue } from '../src/release/receipt.js';
 
 test('stage windows can meet at the same frame and remain independently queryable', () => {
   const data = structuredClone(stage);
@@ -98,20 +99,107 @@ test('last partial meter window is included with an absolute frame offset', () =
   assert.throws(() => segmentSignals(samples,500,79), /meter window/);
 });
 
-test('possibly coherent individual tracks can saturate a mix or cancel it', () => {
+test('the fixed level plan attenuates a coherent mix so delivery never saturates', () => {
   const mic = block('mic',800,800,22000);
   const bed = block('bed',800,800,12000);
-  const saturated = new Desk(stage,rights(),[capture([mic,bed])]).assess(request());
-  assert.equal(saturated.decision.evidence[0]?.signal.clipped,0);
-  assert.equal(saturated.decision.evidence[1]?.signal.clipped,0);
-  assert.equal(saturated.decision.mixSaturations,800);
-  assert.equal(saturated.decision.output?.peak,32768);
-  assert.deepEqual(saturated.decision.reasons,['output-peak','output-clipped']);
+  const controlled = new Desk(stage,rights(),[capture([mic,bed])]).assess(request());
+  assert.equal(controlled.decision.evidence[0]?.signal.clipped,0);
+  assert.equal(controlled.decision.evidence[1]?.signal.clipped,0);
+  assert.equal(controlled.decision.mixSaturations,0);
+  assert.ok(controlled.decision.output!.peak <= stage.cues[0]!.limits.maxPeak);
+  assert.equal(controlled.decision.levelPlan?.factors.length,1);
+  assert.ok(controlled.decision.levelPlan!.factors[0]!.factor < 256);
+  assert.equal(controlled.decision.accepted,true);
+  assert.ok(controlled.samples?.every(sample => Math.abs(sample) <= 24000));
   const opposite = {...bed,samples:Int16Array.from(mic.samples, sample => -sample)};
   const cancelled = new Desk(stage,rights(),[capture([mic,opposite])]).assess(request());
   assert.equal(cancelled.decision.mixSaturations,0);
   assert.equal(cancelled.decision.output?.peak,0);
-  assert.ok(cancelled.samples?.every(sample => sample === 0));
+  assert.equal(cancelled.samples, undefined);
+  assert.ok(cancelled.decision.reasons.includes('output-quiet-window'));
+  assert.deepEqual(cancelled.decision.quietWindows, [{start:800,end:1600}]);
+});
+
+test('clipping captured in a source track is reported with its bad frames even when the mix is quiet', () => {
+  const clippedMic = block('mic',800,800,32767);
+  const cancellingBed = {...block('bed',800,800,100),
+    samples: Int16Array.from({length:800}, (_, i) => i % 30 < 15 ? -32767 : 32767)};
+  const desk = new Desk(stage,rights(),[capture([clippedMic,cancellingBed])]);
+  const decision = desk.assess(request()).decision;
+  assert.equal(decision.accepted,false);
+  assert.ok(decision.reasons.includes('microphone-clipped'));
+  assert.ok(decision.reasons.includes('microphone-distortion-window'));
+  assert.deepEqual(decision.evidence[0]?.distortion,[{start:800,end:1600,clipped:800}]);
+  assert.ok((decision.output?.peak ?? 1) < 24000);
+});
+
+test('level planning is keyed to absolute frames so split requests match one continuous delivery', () => {
+  const mic = block('mic',800,800,22000);
+  const bed = block('bed',800,800,12000);
+  const desk = new Desk(stage,rights(),[capture([mic,bed])]);
+  const whole = desk.assess(request({start:800,end:1600}));
+  const first = desk.assess(request({id:'part-one',start:800,end:1200}));
+  const second = desk.assess(request({id:'part-two',start:1200,end:1600}));
+  assert.equal(whole.decision.accepted && first.decision.accepted && second.decision.accepted, true);
+  const stitched = Int16Array.from([...first.samples!, ...second.samples!]);
+  assert.deepEqual(stitched, whole.samples);
+  assert.equal(first.decision.levelPlan!.id, whole.decision.levelPlan!.id);
+  assert.equal(second.decision.levelPlan!.id, whole.decision.levelPlan!.id);
+  const shifted = desk.assess(request({id:'shifted',start:900,end:1500}));
+  const expected = whole.samples!.subarray(100, 700);
+  assert.deepEqual(shifted.samples!, expected);
+  const items = [issue(desk, request({id:'part-one',start:800,end:1200})),
+    issue(desk, request({id:'part-two',start:1200,end:1600})),
+    issue(desk, request({id:'part-three',start:1000,end:1400}))];
+  assert.ok(items.every(item => 'receipt' in item));
+  const plans = new Set(items.map(item => 'receipt' in item && item.receipt.levelPlan.id));
+  assert.equal(plans.size, 1);
+});
+
+test('a loud neighbour changes the plan identity while the delivered frames still respect the limit', () => {
+  const mic = block('mic',800,800,3000);
+  const bed = block('bed',800,800,2000);
+  const calm = new Desk(stage,rights(),[capture([mic,bed])]).assess(request());
+  const loudMic = block('mic',800,800,23000);
+  const loudBed = block('bed',800,800,12000);
+  const neighbour = new Desk(stage,rights(),[
+    capture([loudMic,loudBed]),
+  ]).assess(request());
+  assert.equal(calm.decision.levelPlan!.factors[0]!.factor,256);
+  assert.notEqual(neighbour.decision.levelPlan!.id, calm.decision.levelPlan!.id);
+  assert.ok(neighbour.decision.levelPlan!.factors[0]!.factor < 256);
+  assert.equal(neighbour.decision.accepted, true);
+  assert.ok(neighbour.samples!.every(sample => Math.abs(sample) <= 24000));
+});
+
+test('a quiet full window is caught by the window check even when the aggregate RMS passes', () => {
+  const wide: Program = structuredClone(stage);
+  wide.cues[0] = {...wide.cues[0]!, start: 0, end: 9000};
+  wide.cues[1] = {...wide.cues[1]!, start: 9000, end: 9800};
+  const length = 8900;
+  const micSamples = new Int16Array(length);
+  const bedSamples = new Int16Array(length);
+  micSamples.fill(3000);
+  bedSamples.fill(1500);
+  micSamples.subarray(8000).fill(50);
+  bedSamples.subarray(8000).fill(25);
+  const chunks = (track: 'mic' | 'bed', samples: Int16Array) => {
+    const pieces = [];
+    for (let at = 0; at < samples.length; at += 4000) {
+      pieces.push({track, start: at, encoding: 'delta' as const, samples: samples.subarray(at, Math.min(at + 4000, samples.length))});
+    }
+    return pieces;
+  };
+  const desk = new Desk(wide, {
+    show: wide.id, edition: wide.edition,
+    rulings: [authority({start: 0, end: 9000}), authority({id: 'mic-wide', sound: 'mic', start: 0, end: 9000})],
+  }, [
+    capture([...chunks('mic', micSamples), ...chunks('bed', bedSamples)]),
+  ]);
+  const decision = desk.assess(request({start:0,end:length})).decision;
+  assert.ok(decision.output!.rms >= 200);
+  assert.deepEqual(decision.quietWindows, [{start:8000,end:8900}]);
+  assert.ok(decision.reasons.includes('output-quiet-window'));
 });
 
 test('a missing or ambiguous accompaniment prevents release according to the cue', () => {

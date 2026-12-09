@@ -11,16 +11,38 @@ import { authority, block, capture, request, rights, solo, soloRequest, stage } 
 const sound = capture();
 const voice = solo();
 const approved = new Desk(stage, rights(), [sound, voice]);
-const overload = capture([block('mic', 800, 800, 23000), block('bed', 800, 800, 10000)]);
+const overload = capture([block('mic', 800, 800, 23000), block('bed', 800, 800, 12000)]);
 const louder = new Desk(stage, rights(), [overload, voice]);
 const requestA = request();
 const requestB = soloRequest();
 const first = approved.assess(requestA).decision;
 const second = louder.assess(requestA).decision;
 assert.equal(first.accepted, true);
-assert.equal(second.accepted, false);
-assert.ok(second.reasons.includes('output-clipped'));
+assert.equal(second.accepted, true);
+assert.equal(second.mixSaturations, 0);
+assert.ok(second.output!.peak <= stage.cues[0]!.limits.maxPeak);
+assert.notEqual(first.levelPlan!.id, second.levelPlan!.id);
+assert.ok(second.levelPlan!.factors[0]!.factor < 256);
 assert.equal(compareDecisions(first, second).captureChanged, true);
+
+const distortedMic = block('mic', 800, 800, 32767);
+const maskingBed = {
+  ...block('bed', 800, 800, 100),
+  samples: Int16Array.from({length: 800}, (_, i) => (i % 30 < 15 ? -32767 : 32767)),
+};
+const distorted = new Desk(stage, rights(), [capture([distortedMic, maskingBed])]).assess(requestA).decision;
+assert.equal(distorted.accepted, false);
+assert.ok(distorted.reasons.includes('microphone-clipped'));
+assert.ok(distorted.reasons.includes('microphone-distortion-window'));
+assert.deepEqual(distorted.evidence[0]?.distortion, [{start: 800, end: 1600, clipped: 800}]);
+
+const splitOne = approved.assess(request({id: 'part-one', start: 800, end: 1200}));
+const splitTwo = approved.assess(request({id: 'part-two', start: 1200, end: 1600}));
+assert.deepEqual(
+  Int16Array.from([...splitOne.samples!, ...splitTwo.samples!]),
+  approved.assess(requestA).samples,
+);
+assert.equal(splitOne.decision.levelPlan!.id, splitTwo.decision.levelPlan!.id);
 
 const narrowed = new Desk(stage, rights([
   ...rights().rulings,
@@ -49,7 +71,9 @@ try {
   console.log(JSON.stringify({
     show: stage.id,
     clean: first.output,
-    overloaded: second.reasons,
+    arranged: {plan: second.levelPlan!.id, peak: second.output!.peak, saturations: second.mixSaturations},
+    sourceDistortion: distorted.evidence[0]?.distortion,
+    splitPlan: splitOne.decision.levelPlan!.id,
     narrowed: summary.items.map(item => [item.id, item.accepted]),
     verified: receipt.uid,
   }, null, 2));
